@@ -1,0 +1,38 @@
+name: 'Discord Notification'
+description: 'Send notification to Discord'
+inputs:
+  webhook-url:
+    description: 'Discord webhook URL'
+    required: true
+  status:
+    description: 'Job status'
+    required: true
+  message:
+    description: 'Message to send'
+    required: true
+runs:
+  using: 'composite'
+  steps:
+    - name: Send Discord notification
+      shell: bash
+      run: |
+        STATUS_COLOR=3066993
+        if [[ "${{ inputs.status }}" == "failure" ]]; then
+          STATUS_COLOR=15158332
+        elif [[ "${{ inputs.status }}" == "cancelled" ]]; then
+          STATUS_COLOR=8421504
+        fi
+
+        curl -s -X POST -H "Content-Type: application/json" \
+          -d '{
+            "embeds": [{
+              "title": "GitHub Actions - '${{ inputs.status }}'",
+              "description": "'${{ inputs.message }}'",
+              "color": "'$STATUS_COLOR'",
+              "footer": {
+                "text": "Repository: ${{ github.repository }}"
+              },
+              "timestamp": "'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"
+            }]
+          }' \
+          "${{ inputs.webhook-url }}"

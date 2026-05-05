@@ -1,0 +1,91 @@
+groups:
+  - name: application_recording_rules
+    interval: 30s
+    rules:
+      - record: instance:app_requests_per_second:rate5m
+        expr: |
+          sum by (instance) (rate(app_requests_total[5m]))
+
+      - record: instance:app_response_time_p50:rate5m
+        expr: |
+          histogram_quantile(0.50, sum by (le, instance) (rate(app_response_time_seconds_bucket[5m])))
+
+      - record: instance:app_response_time_p95:rate5m
+        expr: |
+          histogram_quantile(0.95, sum by (le, instance) (rate(app_response_time_seconds_bucket[5m])))
+
+      - record: instance:app_response_time_p99:rate5m
+        expr: |
+          histogram_quantile(0.99, sum by (le, instance) (rate(app_response_time_seconds_bucket[5m])))
+
+      - record: instance:app_error_rate:rate5m
+        expr: |
+          sum by (instance) (rate(app_requests_total{status=~"5.."}[5m]))
+          /
+          sum by (instance) (rate(app_requests_total[5m]))
+
+      - record: instance:app_health_status
+        expr: |
+          up{job="devops-app"}
+
+  - name: infrastructure_recording_rules
+    interval: 30s
+    rules:
+      - record: instance:node_cpu_usage:percent
+        expr: |
+          100 - (rate(node_cpu_seconds_total{mode="idle"}[5m]) * 100)
+
+      - record: instance:node_memory_usage:percent
+        expr: |
+          100 - ((node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100)
+
+      - record: instance:node_memory_used_bytes
+        expr: |
+          node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes
+
+      - record: instance:node_disk_usage:percent
+        expr: |
+          100 - ((node_filesystem_avail_bytes / node_filesystem_size_bytes) * 100)
+
+      - record: instance:node_network_receive_bytes_per_second:rate1m
+        expr: |
+          rate(node_network_receive_bytes_total[1m])
+
+      - record: instance:node_network_transmit_bytes_per_second:rate1m
+        expr: |
+          rate(node_network_transmit_bytes_total[1m])
+
+      - record: instance:container_cpu_usage:percent
+        expr: |
+          rate(container_cpu_usage_seconds_total[5m]) * 100
+
+      - record: instance:container_memory_usage:percent
+        expr: |
+          container_memory_usage_bytes / container_spec_memory_limit_bytes * 100
+
+  - name: kubernetes_recording_rules
+    interval: 30s
+    rules:
+      - record: namespace:pod_count:sum
+        expr: |
+          count by (namespace) (kube_pod_info)
+
+      - record: namespace:deployment_count:sum
+        expr: |
+          count by (namespace) (kube_deployment_metadata_generation)
+
+      - record: namespace:service_count:sum
+        expr: |
+          count by (namespace) (kube_service_info)
+
+      - record: pod:cpu_usage:rate5m
+        expr: |
+          sum by (pod, namespace) (rate(container_cpu_usage_seconds_total[5m]))
+
+      - record: pod:memory_usage_bytes
+        expr: |
+          sum by (pod, namespace) (container_memory_usage_bytes)
+
+      - record: deployment:replicas_available:ratio
+        expr: |
+          kube_deployment_status_replicas_available / kube_deployment_status_replicas

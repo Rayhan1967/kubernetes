@@ -1,0 +1,162 @@
+global:
+  resolve_timeout: 5m
+  smtp_smarthost: 'smtp.gmail.com:587'
+  smtp_auth_username: 'your-email@gmail.com'
+  smtp_auth_password: 'your-app-password'
+  smtp_from: 'alertmanager@example.com'
+
+route:
+  group_by: ['alertname', 'severity', 'team', 'component']
+  group_wait: 10s
+  group_interval: 10s
+  repeat_interval: 4h
+  receiver: 'default-receiver'
+  routes:
+    - match:
+        severity: critical
+      receiver: 'critical-receiver'
+      continue: true
+      group_wait: 0s
+
+    - match:
+        team: devops
+      receiver: 'devops-team-receiver'
+      routes:
+        - match:
+            component: application
+          receiver: 'app-alerts-receiver'
+        - match:
+            component: kubernetes
+          receiver: 'k8s-alerts-receiver'
+
+    - match:
+        team: infra
+      receiver: 'infra-team-receiver'
+      routes:
+        - match:
+            component: node
+          receiver: 'infra-alerts-receiver'
+        - match:
+            component: prometheus
+          receiver: 'prometheus-alerts-receiver'
+
+    - match:
+        severity: info
+      receiver: 'info-receiver'
+      mute_time_intervals:
+        - maintenance-hours
+
+inhibit_rules:
+  - source_match:
+      severity: 'critical'
+    target_match:
+      severity: 'warning'
+    equal: ['alertname', 'instance', 'team']
+
+  - source_match:
+      alertname: 'ApplicationDown'
+    target_match_re:
+      alertname: '.*'
+    equal: ['instance']
+
+  - source_match:
+      alertname: 'PodCrashLooping'
+    target_match:
+      alertname: 'ApplicationRestartingTooMuch'
+    equal: ['pod', 'namespace']
+
+receivers:
+  - name: 'default-receiver'
+    email_configs:
+      - to: 'devops-team@example.com'
+        send_resolved: true
+        headers:
+          from: 'AlertManager <alertmanager@example.com>'
+          subject: '[{{ .Status | toUpper }}] {{ .GroupLabels.alertname }} - {{ .GroupLabels.instance }}'
+        html: |
+          <!DOCTYPE html>
+          <html>
+          <body>
+          <h2>Alert: {{ .GroupLabels.alertname }}</h2>
+          <p><strong>Status:</strong> {{ .Status }}</p>
+          <p><strong>Severity:</strong> {{ .GroupLabels.severity }}</p>
+          <p><strong>Team:</strong> {{ .GroupLabels.team }}</p>
+          <p><strong>Component:</strong> {{ .GroupLabels.component }}</p>
+          <h3>Firing Alerts:</h3>
+          <ul>
+          {{ range .Alerts }}
+            <li>{{ .Annotations.summary }} - {{ .Labels.instance }}</li>
+          {{ end }}
+          </ul>
+          <p><a href="{{ .ExternalURL }}">View in AlertManager</a></p>
+          </body>
+          </html>
+
+  - name: 'critical-receiver'
+    email_configs:
+      - to: 'devops-oncall@example.com'
+        send_resolved: true
+        headers:
+          subject: '[CRITICAL] {{ .GroupLabels.alertname }} - IMMEDIATE ACTION REQUIRED'
+        html: |
+          <!DOCTYPE html>
+          <html>
+          <body style="background-color: #ffcccc;">
+          <h1 style="color: #cc0000;">⚠️ CRITICAL ALERT ⚠️</h1>
+          <h2>{{ .GroupLabels.alertname }}</h2>
+          <p><strong>IMMEDIATE ACTION REQUIRED</strong></p>
+          {{ range .Alerts }}
+          <p>{{ .Annotations.description }}</p>
+          {{ end }}
+          <p><a href="{{ .ExternalURL }}">View in AlertManager</a></p>
+          </body>
+          </html>
+    webhook_configs:
+      - url: 'https://hooks.slack.com/services/YOUR/SLACK/WEBHOOK'
+        send_resolved: true
+
+  - name: 'devops-team-receiver'
+    email_configs:
+      - to: 'devops-team@example.com'
+        send_resolved: true
+
+  - name: 'app-alerts-receiver'
+    email_configs:
+      - to: 'app-team@example.com'
+        send_resolved: true
+
+  - name: 'k8s-alerts-receiver'
+    email_configs:
+      - to: 'k8s-team@example.com'
+        send_resolved: true
+
+  - name: 'infra-team-receiver'
+    email_configs:
+      - to: 'infra-team@example.com'
+        send_resolved: true
+
+  - name: 'infra-alerts-receiver'
+    email_configs:
+      - to: 'infrastructure@example.com'
+        send_resolved: true
+
+  - name: 'prometheus-alerts-receiver'
+    email_configs:
+      - to: 'sre-team@example.com'
+        send_resolved: true
+
+  - name: 'info-receiver'
+    email_configs:
+      - to: 'info-alerts@example.com'
+        send_resolved: true
+
+  - name: 'null'
+
+time_intervals:
+  - name: maintenance-hours
+    time_intervals:
+      - weekdays: ['monday:friday']
+        times:
+          - begin: '09:00'
+            end: '17:00'
+        location: 'Asia/Jakarta'

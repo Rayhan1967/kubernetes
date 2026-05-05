@@ -1,0 +1,405 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Deployment environment'
+        required: true
+        default: 'staging'
+        type: choice
+        options:
+          - staging
+          - production
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  KIND_CLUSTER_NAME: devops-cluster
+  GO_VERSION: '1.21'
+  DOCKER_BUILDX_PLATFORM: 'linux/amd64,linux/arm64'
+
+jobs:
+  lint:
+    name: Code Quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Run Go linter
+        uses: golangci/golangci-lint-action@v6
+        with:
+          version: latest
+          args: --timeout=5m
+
+      - name: Run staticcheck
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@latest
+          staticcheck ./...
+
+      - name: Check go mod tidy
+        working-directory: ./app
+        run: |
+          go mod tidy
+          git diff --exit-code
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Download dependencies
+        working-directory: ./app
+        run: go mod download
+
+      - name: Run unit tests
+        working-directory: ./app
+        run: |
+          go test -v -race -coverprofile=coverage.out -covermode=atomic ./...
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: ./app/coverage.out
+          flags: unittests
+          name: codecov-umbrella
+
+      - name: Generate test report
+        uses: dorny/test-reporter@v1
+        if: always()
+        with:
+          name: go-tests
+          path: app/*.out
+          reporter: go-printf
+
+  build:
+    name: Build
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Build application
+        working-directory: ./app
+        run: |
+          GIT_COMMIT=${{ github.sha }}
+          BUILD_TIME=$(date -u '+%Y-%m-%d_%H:%M:%S')
+          go build -ldflags="-s -w -X main.buildCommit=$GIT_COMMIT -X main.buildTime=$BUILD_TIME" -o server .
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./app
+          platforms: linux/amd64,linux/arm64
+          push: false
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:pr-${{ github.event.pull_request.number }}
+          build-args: |
+            GIT_COMMIT=${{ github.sha }}
+            BUILD_TIME=${{ github.timestamp }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: ./app
+          severity: 'CRITICAL,HIGH'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+
+      - name: Upload Trivy results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: 'trivy-results.sarif'
+
+  docker-push:
+    name: Push to Container Registry
+    needs: build
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image-digest: ${{ steps.push.outputs.digest }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ github.sha }}
+
+      - name: Push to Container Registry
+        id: push
+        uses: docker/build-push-action@v5
+        with:
+          context: ./app
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            GIT_COMMIT=${{ github.sha }}
+            BUILD_TIME=${{ github.timestamp }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Save image digest
+        run: |
+          echo "${{ steps.push.outputs.digest }}" > image-digest.txt
+          echo "${{ steps.push.outputs.digest }}"
+
+      - name: Upload image digest as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-digest
+          path: image-digest.txt
+          retention-days: 30
+
+      - name: Create GitHub Release
+        if: github.ref == 'refs/heads/main'
+        uses: actions/create-release@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ github.sha }}
+          release_name: Release ${{ github.sha }}
+          draft: true
+          prerelease: false
+
+  notify:
+    name: Notifications
+    needs: [docker-push]
+    runs-on: ubuntu-latest
+    if: always()
+
+    steps:
+      - name: Discord Notification
+        if: env.DISCORD_WEBHOOK != ''
+        uses: ./.github/actions/discord-notify
+        with:
+          webhook-url: ${{ secrets.DISCORD_WEBHOOK }}
+          status: ${{ job.status }}
+          message: "Build ${{ job.status }}: ${{ job.display_name }} - ${{ github.event.pull_request.title || github.ref }}"
+
+      - name: Slack Notification
+        if: env.SLACK_WEBHOOK != ''
+        uses: 8398a7/action-slack@v3
+        with:
+          status: ${{ job.status }}
+          fields: repo,message,commit,author,took
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK }}
+
+  deploy-kind:
+    name: Deploy to Kind Cluster
+    needs: [docker-push, notify]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download image digest
+        uses: actions/download-artifact@v4
+        with:
+          name: image-digest
+          path: .
+
+      - name: Set environment variables
+        run: |
+          IMAGE_DIGEST=$(cat image-digest.txt)
+          echo "IMAGE_DIGEST=$IMAGE_DIGEST" >> $GITHUB_ENV
+          echo "Full image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${IMAGE_DIGEST}"
+
+      - name: Install Kind
+        run: |
+          go install sigs.k8s.io/kind@v0.20.0
+          sudo mv $(go env GOPATH)/kind /usr/local/bin/kind
+
+      - name: Create Kind cluster
+        run: |
+          kind create cluster --name ${{ env.KIND_CLUSTER_NAME }} --wait 5m
+
+      - name: Install kubectl
+        run: |
+          curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+          chmod +x kubectl
+          sudo mv kubectl /usr/local/bin/kubectl
+
+      - name: Install Helm
+        run: |
+          curl -fsSL https://get.helm.sh/helm-v3.14.0-linux-amd64.tar.gz | tar -xz
+          sudo mv linux-amd64/helm /usr/local/bin/helm
+          rm -rf linux-amd64
+
+      - name: Deploy monitoring stack (Prometheus + Grafana)
+        run: |
+          kubectl create namespace monitoring --dry-run=client -o yaml | kubectl apply -f -
+          helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+          helm repo update
+          helm upgrade --install monitoring prometheus-community/kube-prometheus-stack \
+            --namespace monitoring \
+            --set prometheus.prometheusSpec.retention=7d \
+            --set prometheus.prometheusSpec.serviceMonitorSelectorNil=false \
+            --set grafana.enabled=true \
+            --set grafana.adminPassword=${{ secrets.GRAFANA_PASSWORD }} \
+            --set alertmanager.enabled=true \
+            --set prometheusOperator.admissionWebhooks.enabled=false \
+            --wait --timeout 300s
+
+      - name: Deploy application
+        run: |
+          IMAGE_FULL=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${IMAGE_DIGEST}
+          echo "Deploying with image: $IMAGE_FULL"
+
+          kubectl create namespace devops --dry-run=client -o yaml | kubectl apply -f -
+
+          sed 's|ghcr.io/\${{ github.repository }}/devops-app:\${{ github.sha }}|'${IMAGE_FULL}'|g' kubernetes/deployment.yaml | kubectl apply -f -
+          sed 's/\${{ github.repository }}/${{ github.repository }}/g' kubernetes/deployment.yaml | kubectl apply -f - || true
+          kubectl apply -f kubernetes/service.yaml
+
+      - name: Deploy ServiceMonitor
+        run: |
+          sed 's/\${{ github.sha }}/${{ github.sha }}/g' kubernetes/service-monitor.yaml | kubectl apply -f -
+
+      - name: Wait for deployment
+        run: |
+          kubectl wait --for=condition=available deployment/devops-app -n devops --timeout=300s
+
+      - name: Verify deployment
+        run: |
+          echo "=== Pods in devops namespace ==="
+          kubectl get pods -n devops
+
+          echo "=== Services in devops namespace ==="
+          kubectl get svc -n devops
+
+          echo "=== Pods in monitoring namespace ==="
+          kubectl get pods -n monitoring
+
+          echo "=== ServiceMonitors ==="
+          kubectl get servicemonitors -n devops
+
+          echo "=== Application Health ==="
+          kubectl exec -n devops deployment/devops-app -- wget -qO- http://localhost:8080/health || echo "Health check failed"
+
+      - name: Run smoke tests
+        run: |
+          echo "Waiting for service to be ready..."
+          sleep 10
+
+          kubectl port-forward -n devops svc/devops-app 8080:80 &
+          sleep 5
+
+          curl -f http://localhost:8080/health || exit 1
+          curl -f http://localhost:8080/metrics | grep -q app_requests_total || exit 1
+
+          pkill -f "port-forward"
+
+      - name: Show application logs
+        if: always()
+        run: |
+          echo "=== Application Pod Logs ==="
+          kubectl logs -n devops -l app=devops-app --tail=30 || true
+
+          echo "=== Prometheus Status ==="
+          kubectl get prometheus -n monitoring -o wide || true
+
+      - name: Cleanup Kind cluster
+        if: always()
+        run: |
+          kind delete cluster --name ${{ env.KIND_CLUSTER_NAME }} || true
+
+  rollback:
+    name: Rollback
+    needs: deploy-kind
+    runs-on: ubuntu-latest
+    if: failure()
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download previous image digest
+        uses: actions/download-artifact@v4
+        with:
+          name: image-digest
+          path: .
+
+      - name: Get previous image from git tags
+        run: |
+          PREVIOUS_TAG=$(git describe --tags --abbrev=0 HEAD^)
+          echo "Rolling back to: $PREVIOUS_TAG"
+
+      - name: Notify on failure
+        uses: 8398a7/action-slack@v3
+        if: env.SLACK_WEBHOOK != ''
+        with:
+          status: failure
+          fields: repo,message,commit,author
+          mention: 'here'
+          if_mention: failure,warnings
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK }}

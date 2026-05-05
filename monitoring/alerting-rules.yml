@@ -1,0 +1,251 @@
+groups:
+  - name: application_alerts
+    interval: 30s
+    rules:
+      - alert: ApplicationDown
+        expr: up{job="devops-app"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          team: devops
+          component: application
+        annotations:
+          summary: "Application {{ $labels.instance }} is down"
+          description: "Application has been down for more than 1 minute"
+          runbook_url: "https://runbooks.example.com/app-down"
+
+      - alert: HighRequestRate
+        expr: rate(app_requests_total[5m]) > 100
+        for: 2m
+        labels:
+          severity: warning
+          team: devops
+          component: application
+        annotations:
+          summary: "High request rate on {{ $labels.instance }}"
+          description: "Request rate is {{ $value }} req/s (threshold: 100)"
+
+      - alert: HighResponseTimeP95
+        expr: histogram_quantile(0.95, rate(app_response_time_seconds_bucket[5m])) > 1
+        for: 5m
+        labels:
+          severity: warning
+          team: devops
+          component: application
+        annotations:
+          summary: "High response time (p95)"
+          description: "95th percentile response time is {{ $value }}s (threshold: 1s)"
+
+      - alert: HighErrorRate
+        expr: |
+          sum by (instance) (rate(app_requests_total{status=~"5.."}[5m]))
+          /
+          sum by (instance) (rate(app_requests_total[5m])) > 0.05
+        for: 3m
+        labels:
+          severity: critical
+          team: devops
+          component: application
+        annotations:
+          summary: "High error rate on {{ $labels.instance }}"
+          description: "Error rate is {{ $value | humanizePercentage }} (threshold: 5%)"
+
+      - alert: ApplicationNotReady
+        expr: |
+          kube_pod_status_ready{namespace="devops", condition="true"} == 0
+        for: 5m
+        labels:
+          severity: warning
+          team: devops
+          component: kubernetes
+        annotations:
+          summary: "Pod {{ $labels.pod }} is not ready"
+          description: "Pod has been not ready for more than 5 minutes"
+
+      - alert: ApplicationRestartingTooMuch
+        expr: |
+          increase(kube_pod_container_status_restarts_total{namespace="devops"}[1h]) > 5
+        for: 5m
+        labels:
+          severity: warning
+          team: devops
+          component: kubernetes
+        annotations:
+          summary: "Pod {{ $labels.pod }} restarting too frequently"
+          description: "Pod has restarted {{ $value }} times in the last hour"
+
+  - name: infrastructure_alerts
+    interval: 30s
+    rules:
+      - alert: HighCPUUsage
+        expr: |
+          100 - (rate(node_cpu_seconds_total{mode="idle"}[5m]) * 100) > 80
+        for: 5m
+        labels:
+          severity: warning
+          team: infra
+          component: node
+        annotations:
+          summary: "High CPU usage on {{ $labels.instance }}"
+          description: "CPU usage is {{ $value }}% (threshold: 80%)"
+
+      - alert: CriticalCPUUsage
+        expr: |
+          100 - (rate(node_cpu_seconds_total{mode="idle"}[5m]) * 100) > 95
+        for: 2m
+        labels:
+          severity: critical
+          team: infra
+          component: node
+        annotations:
+          summary: "Critical CPU usage on {{ $labels.instance }}"
+          description: "CPU usage is {{ $value }}% (threshold: 95%)"
+
+      - alert: HighMemoryUsage
+        expr: |
+          (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100 < 20
+        for: 5m
+        labels:
+          severity: warning
+          team: infra
+          component: node
+        annotations:
+          summary: "High memory usage on {{ $labels.instance }}"
+          description: "Available memory is {{ $value }}% (threshold: <20%)"
+
+      - alert: CriticalMemoryUsage
+        expr: |
+          (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100 < 10
+        for: 2m
+        labels:
+          severity: critical
+          team: infra
+          component: node
+        annotations:
+          summary: "Critical memory usage on {{ $labels.instance }}"
+          description: "Available memory is {{ $value }}% (threshold: <10%)"
+
+      - alert: HighDiskUsage
+        expr: |
+          (node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}) * 100 < 20
+        for: 10m
+        labels:
+          severity: warning
+          team: infra
+          component: node
+        annotations:
+          summary: "High disk usage on {{ $labels.instance }}"
+          description: "Disk usage is {{ $value }}% (threshold: >80%)"
+
+      - alert: CriticalDiskUsage
+        expr: |
+          (node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}) * 100 < 10
+        for: 5m
+        labels:
+          severity: critical
+          team: infra
+          component: node
+        annotations:
+          summary: "Critical disk usage on {{ $labels.instance }}"
+          description: "Disk usage is {{ $value }}% (threshold: >90%)"
+
+      - alert: HighNetworkReceiveTraffic
+        expr: |
+          rate(node_network_receive_bytes_total[5m]) > 100000000
+        for: 5m
+        labels:
+          severity: info
+          team: infra
+          component: network
+        annotations:
+          summary: "High network receive traffic on {{ $labels.instance }}"
+          description: "Network receive is {{ $value | humanize }}B/s"
+
+  - name: kubernetes_alerts
+    interval: 30s
+    rules:
+      - alert: DeploymentReplicasMismatch
+        expr: |
+          kube_deployment_status_replicas_available != kube_deployment_status_replicas
+        for: 5m
+        labels:
+          severity: warning
+          team: devops
+          component: kubernetes
+        annotations:
+          summary: "Deployment {{ $labels.namespace }}/{{ $labels.deployment }} replicas mismatch"
+          description: "Expected {{ $value }} replicas, but only {{ $labels.replicas }} available"
+
+      - alert: PodCrashLooping
+        expr: |
+          kube_pod_container_status_restarts_total > 5
+        for: 5m
+        labels:
+          severity: critical
+          team: devops
+          component: kubernetes
+        annotations:
+          summary: "Pod {{ $labels.pod }} in {{ $labels.namespace }} is crash looping"
+          description: "Pod has restarted {{ $value }} times"
+
+      - alert: PVCPendingRemoval
+        expr: |
+          kube_persistentvolumeclaim_status_phase{phase="Pending"} == 1
+        for: 5m
+        labels:
+          severity: warning
+          team: devops
+          component: storage
+        annotations:
+          summary: "PVC {{ $labels.persistentvolumeclaim }} in {{ $labels.namespace }} is pending"
+          description: "PVC has been pending for more than 5 minutes"
+
+      - alert: HPAReplicasAtMax
+        expr: |
+          kube_horizontalpodautoscaler_status_desired_replicas >= kube_horizontalpodautoscaler_spec_max_replicas
+        for: 10m
+        labels:
+          severity: warning
+          team: devops
+          component: kubernetes
+        annotations:
+          summary: "HPA {{ $labels.namespace }}/{{ $labels.horizontalpodautoscaler }} at max replicas"
+          description: "HPA has reached maximum replicas {{ $value }}"
+
+  - name: prometheus_alerts
+    interval: 30s
+    rules:
+      - alert: PrometheusTargetDown
+        expr: up == 0
+        for: 3m
+        labels:
+          severity: critical
+          team: infra
+          component: prometheus
+        annotations:
+          summary: "Prometheus target {{ $labels.job }} is down"
+          description: "Target has been down for more than 3 minutes"
+
+      - alert: PrometheusConfigReloadFailed
+        expr: |
+          prometheus_config_last_reload_successful == 0
+        for: 5m
+        labels:
+          severity: warning
+          team: infra
+          component: prometheus
+        annotations:
+          summary: "Prometheus config reload failed"
+          description: "Prometheus configuration has failed to reload"
+
+      - alert: PrometheusRuleEvaluationFailed
+        expr: |
+          prometheus_rule_evaluation_errors_total > 0
+        for: 5m
+        labels:
+          severity: warning
+          team: infra
+          component: prometheus
+        annotations:
+          summary: "Prometheus rule evaluation failed"
+          description: "Rules have failed to evaluate"

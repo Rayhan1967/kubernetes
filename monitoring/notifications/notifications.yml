@@ -1,0 +1,18 @@
+notifiers:
+  - name: email-notification
+    type: email
+    uid: email-alert
+    org_id: 1
+    is_default: true
+    send_reminder: true
+    frequency: 4h
+    settings:
+      addresses: "devops-team@example.com"
+      singleEmail: false
+      fromAddress: grafana@example.com
+      smtpHost: smtp.gmail.com
+      smtpPort: "587"
+      smtpUser: your-email@gmail.com
+      smtpPassword: your-app-password
+      tlsSkipVerify: false
+      startTLSPolicy: always
