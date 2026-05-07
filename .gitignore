@@ -1,0 +1,64 @@
+# Binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+server
+coverage.out
+
+# Go
+vendor/
+*.log
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Docker
+.dockerignore
+
+# Node (if any)
+node_modules/
+npm-debug.log
+yarn-error.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Terraform
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+crash.log
+
+# Kubernetes
+*.kubeconfig
+kubeconfig-*
+
+# Secrets
+*.pem
+*.key
+.env
+.env.*
+secrets.yaml
+
+# Build
+dist/
+build/
+
+# Monitoring
+prometheus-data/
+grafana-data/
+
+# Temporary
+tmp/
+temp/
+*.tmp

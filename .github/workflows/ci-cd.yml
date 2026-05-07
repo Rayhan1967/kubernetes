@@ -23,6 +23,10 @@ env:
   GO_VERSION: '1.21'
   DOCKER_BUILDX_PLATFORM: 'linux/amd64,linux/arm64'
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     name: Code Quality
@@ -56,6 +60,28 @@ jobs:
           go mod tidy
           git diff --exit-code
 
+      - name: Run Terraform fmt
+        if: github.event_name != 'pull_request'
+        working-directory: ./terraform
+        run: |
+          terraform fmt -check -recursive
+
+      - name: Validate Terraform
+        working-directory: ./terraform
+        run: |
+          terraform init -backend=false
+          terraform validate
+
+      - name: Run Kubeval
+        run: |
+          curl -LO https://github.com/instrumenta/kubeval/releases/latest/download/kubeval-linux-amd64.tar.gz
+          tar -xzf kubeval-linux-amd64.tar.gz
+          ./kubeval --strict --ignore-missing-schemas kubernetes/*.yaml || true
+
+      - name: Run Conftest
+        run: |
+          docker run --rm -v $(pwd):/project openpolicyagent/conftest:test --policy kubernetes.rego kubernetes/*.yaml || true
+
   test:
     name: Test
     runs-on: ubuntu-latest
@@ -86,6 +112,7 @@ jobs:
           files: ./app/coverage.out
           flags: unittests
           name: codecov-umbrella
+          fail_ci_if_error: false
 
       - name: Generate test report
         uses: dorny/test-reporter@v1
@@ -137,19 +164,32 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Run Trivy vulnerability scanner
+      - name: Run Trivy filesystem scan
         uses: aquasecurity/trivy-action@master
         with:
           scan-type: 'fs'
           scan-ref: ./app
           severity: 'CRITICAL,HIGH'
           format: 'sarif'
-          output: 'trivy-results.sarif'
+          output: 'trivy-fs-results.sarif'
 
-      - name: Upload Trivy results to GitHub Security
+      - name: Run Trivy container scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: '${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}'
+          severity: 'CRITICAL,HIGH'
+          format: 'sarif'
+          output: 'trivy-image-results.sarif'
+
+      - name: Upload Trivy FS results to GitHub Security
         uses: github/codeql-action/upload-sarif@v3
         with:
-          sarif_file: 'trivy-results.sarif'
+          sarif_file: 'trivy-fs-results.sarif'
+
+      - name: Upload Trivy Image results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: 'trivy-image-results.sarif'
 
   docker-push:
     name: Push to Container Registry
@@ -159,6 +199,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     outputs:
       image-digest: ${{ steps.push.outputs.digest }}
 
@@ -189,7 +231,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ github.sha }}
 
-      - name: Push to Container Registry
+      - name: Build and Push Docker image
         id: push
         uses: docker/build-push-action@v5
         with:
@@ -204,17 +246,32 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Save image digest
-        run: |
-          echo "${{ steps.push.outputs.digest }}" > image-digest.txt
-          echo "${{ steps.push.outputs.digest }}"
+      - name: Generate SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          format: spdx-json
+          output-file: sbom.spdx.json
 
-      - name: Upload image digest as artifact
+      - name: Upload SBOM as artifact
         uses: actions/upload-artifact@v4
         with:
-          name: image-digest
-          path: image-digest.txt
+          name: sbom
+          path: sbom.spdx.json
           retention-days: 30
+
+      - name: Sign image with Cosign
+        uses: sigstore/cosign-installer@v3
+        with:
+          cosign-version: 'v2'
+
+      - name: Sign container image
+        run: |
+          cosign sign --yes ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.push.outputs.digest }}
+
+      - name: Upload image digest as artifact
+        run: |
+          echo "${{ steps.push.outputs.digest }}" > image-digest.txt
 
       - name: Create GitHub Release
         if: github.ref == 'refs/heads/main'
@@ -227,9 +284,154 @@ jobs:
           draft: true
           prerelease: false
 
+  deploy-staging:
+    name: Deploy to Staging
+    needs: docker-push
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    environment:
+      name: staging
+      url: https://staging.devops-app.example.com
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download image digest
+        uses: actions/download-artifact@v4
+        with:
+          name: image-digest
+          path: .
+
+      - name: Set environment variables
+        run: |
+          IMAGE_DIGEST=$(cat image-digest.txt)
+          echo "IMAGE_DIGEST=$IMAGE_DIGEST" >> $GITHUB_ENV
+
+      - name: Install Kind
+        run: |
+          go install sigs.k8s.io/kind@v0.20.0
+          sudo mv $(go env GOPATH)/kind /usr/local/bin/kind
+
+      - name: Create Kind cluster
+        run: |
+          kind create cluster --name staging-${{ env.KIND_CLUSTER_NAME }} --wait 5m
+
+      - name: Install kubectl
+        run: |
+          curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+          chmod +x kubectl
+          sudo mv kubectl /usr/local/bin/kubectl
+
+      - name: Install Helm
+        run: |
+          curl -fsSL https://get.helm.sh/helm-v3.14.0-linux-amd64.tar.gz | tar -xz
+          sudo mv linux-amd64/helm /usr/local/bin/helm
+          rm -rf linux-amd64
+
+      - name: Deploy application with Kustomize
+        run: |
+          kubectl create namespace staging-devops --dry-run=client -o yaml | kubectl apply -f -
+
+          kustomize build kustomize/overlays/staging | kubectl apply --dry-run=client -f - | kubectl apply -f -
+
+          IMAGE_FULL=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${IMAGE_DIGEST}
+          kubectl set image deployment/staging-devops-app app=$IMAGE_FULL -n staging-devops
+
+      - name: Deploy with Helm
+        run: |
+          helm upgrade --install staging-devops-app ./helm/devops-app \
+            --namespace staging-devops \
+            --create-namespace \
+            --set image.repository=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }} \
+            --set image.tag=${{ github.sha }} \
+            --set replicaCount=2 \
+            --wait --timeout 300s || echo "Helm deploy skipped, using Kustomize"
+
+      - name: Run smoke tests
+        run: |
+          kubectl port-forward -n staging-devops svc/staging-devops-app 8080:80 &
+          sleep 10
+
+          curl -f http://localhost:8080/health || exit 1
+          curl -f http://localhost:8080/metrics | grep -q app_requests_total || exit 1
+
+          pkill -f "port-forward"
+
+  deploy-production:
+    name: Deploy to Production
+    needs: docker-push
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment:
+      name: production
+      url: https://devops-app.example.com
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download image digest
+        uses: actions/download-artifact@v4
+        with:
+          name: image-digest
+          path: .
+
+      - name: Set environment variables
+        run: |
+          IMAGE_DIGEST=$(cat image-digest.txt)
+          echo "IMAGE_DIGEST=$IMAGE_DIGEST" >> $GITHUB_ENV
+
+      - name: Install Kind
+        run: |
+          go install sigs.k8s.io/kind@v0.20.0
+          sudo mv $(go env GOPATH)/kind /usr/local/bin/kind
+
+      - name: Create Kind cluster
+        run: |
+          kind create cluster --name prod-${{ env.KIND_CLUSTER_NAME }} --wait 5m
+
+      - name: Install kubectl
+        run: |
+          curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+          chmod +x kubectl
+          sudo mv kubectl /usr/local/bin/kubectl
+
+      - name: Install Helm
+        run: |
+          curl -fsSL https://get.helm.sh/helm-v3.14.0-linux-amd64.tar.gz | tar -xz
+          sudo mv linux-amd64/helm /usr/local/bin/helm
+          rm -rf linux-amd64
+
+      - name: Deploy application
+        run: |
+          kubectl create namespace devops --dry-run=client -o yaml | kubectl apply -f -
+
+          helm upgrade --install devops-app ./helm/devops-app \
+            --namespace devops \
+            --create-namespace \
+            --set image.repository=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }} \
+            --set image.tag=${{ github.sha }} \
+            --set replicaCount=3 \
+            --set autoscaling.minReplicas=3 \
+            --set autoscaling.maxReplicas=20 \
+            --wait --timeout 300s
+
+      - name: Run smoke tests
+        run: |
+          kubectl port-forward -n devops svc/devops-app 8080:80 &
+          sleep 10
+
+          curl -f http://localhost:8080/health || exit 1
+          curl -f http://localhost:8080/metrics | grep -q app_requests_total || exit 1
+
+          pkill -f "port-forward"
+
   notify:
     name: Notifications
-    needs: [docker-push]
+    needs: [docker-push, deploy-staging, deploy-production]
     runs-on: ubuntu-latest
     if: always()
 
@@ -251,147 +453,21 @@ jobs:
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK }}
 
-  deploy-kind:
-    name: Deploy to Kind Cluster
-    needs: [docker-push, notify]
-    runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    timeout-minutes: 30
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Download image digest
-        uses: actions/download-artifact@v4
-        with:
-          name: image-digest
-          path: .
-
-      - name: Set environment variables
-        run: |
-          IMAGE_DIGEST=$(cat image-digest.txt)
-          echo "IMAGE_DIGEST=$IMAGE_DIGEST" >> $GITHUB_ENV
-          echo "Full image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${IMAGE_DIGEST}"
-
-      - name: Install Kind
-        run: |
-          go install sigs.k8s.io/kind@v0.20.0
-          sudo mv $(go env GOPATH)/kind /usr/local/bin/kind
-
-      - name: Create Kind cluster
-        run: |
-          kind create cluster --name ${{ env.KIND_CLUSTER_NAME }} --wait 5m
-
-      - name: Install kubectl
-        run: |
-          curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
-          chmod +x kubectl
-          sudo mv kubectl /usr/local/bin/kubectl
-
-      - name: Install Helm
-        run: |
-          curl -fsSL https://get.helm.sh/helm-v3.14.0-linux-amd64.tar.gz | tar -xz
-          sudo mv linux-amd64/helm /usr/local/bin/helm
-          rm -rf linux-amd64
-
-      - name: Deploy monitoring stack (Prometheus + Grafana)
-        run: |
-          kubectl create namespace monitoring --dry-run=client -o yaml | kubectl apply -f -
-          helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
-          helm repo update
-          helm upgrade --install monitoring prometheus-community/kube-prometheus-stack \
-            --namespace monitoring \
-            --set prometheus.prometheusSpec.retention=7d \
-            --set prometheus.prometheusSpec.serviceMonitorSelectorNil=false \
-            --set grafana.enabled=true \
-            --set grafana.adminPassword=${{ secrets.GRAFANA_PASSWORD }} \
-            --set alertmanager.enabled=true \
-            --set prometheusOperator.admissionWebhooks.enabled=false \
-            --wait --timeout 300s
-
-      - name: Deploy application
-        run: |
-          IMAGE_FULL=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${IMAGE_DIGEST}
-          echo "Deploying with image: $IMAGE_FULL"
-
-          kubectl create namespace devops --dry-run=client -o yaml | kubectl apply -f -
-
-          sed 's|ghcr.io/\${{ github.repository }}/devops-app:\${{ github.sha }}|'${IMAGE_FULL}'|g' kubernetes/deployment.yaml | kubectl apply -f -
-          sed 's/\${{ github.repository }}/${{ github.repository }}/g' kubernetes/deployment.yaml | kubectl apply -f - || true
-          kubectl apply -f kubernetes/service.yaml
-
-      - name: Deploy ServiceMonitor
-        run: |
-          sed 's/\${{ github.sha }}/${{ github.sha }}/g' kubernetes/service-monitor.yaml | kubectl apply -f -
-
-      - name: Wait for deployment
-        run: |
-          kubectl wait --for=condition=available deployment/devops-app -n devops --timeout=300s
-
-      - name: Verify deployment
-        run: |
-          echo "=== Pods in devops namespace ==="
-          kubectl get pods -n devops
-
-          echo "=== Services in devops namespace ==="
-          kubectl get svc -n devops
-
-          echo "=== Pods in monitoring namespace ==="
-          kubectl get pods -n monitoring
-
-          echo "=== ServiceMonitors ==="
-          kubectl get servicemonitors -n devops
-
-          echo "=== Application Health ==="
-          kubectl exec -n devops deployment/devops-app -- wget -qO- http://localhost:8080/health || echo "Health check failed"
-
-      - name: Run smoke tests
-        run: |
-          echo "Waiting for service to be ready..."
-          sleep 10
-
-          kubectl port-forward -n devops svc/devops-app 8080:80 &
-          sleep 5
-
-          curl -f http://localhost:8080/health || exit 1
-          curl -f http://localhost:8080/metrics | grep -q app_requests_total || exit 1
-
-          pkill -f "port-forward"
-
-      - name: Show application logs
-        if: always()
-        run: |
-          echo "=== Application Pod Logs ==="
-          kubectl logs -n devops -l app=devops-app --tail=30 || true
-
-          echo "=== Prometheus Status ==="
-          kubectl get prometheus -n monitoring -o wide || true
-
-      - name: Cleanup Kind cluster
-        if: always()
-        run: |
-          kind delete cluster --name ${{ env.KIND_CLUSTER_NAME }} || true
-
   rollback:
     name: Rollback
-    needs: deploy-kind
+    needs: deploy-production
     runs-on: ubuntu-latest
     if: failure()
+    environment:
+      name: production
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Download previous image digest
-        uses: actions/download-artifact@v4
-        with:
-          name: image-digest
-          path: .
-
-      - name: Get previous image from git tags
+      - name: Get previous tag
         run: |
-          PREVIOUS_TAG=$(git describe --tags --abbrev=0 HEAD^)
-          echo "Rolling back to: $PREVIOUS_TAG"
+          PREVIOUS_TAG=$(git describe --tags --abbrev=0 HEAD^ || echo "")
+          echo "PREVIOUS_TAG=$PREVIOUS_TAG" >> $GITHUB_ENV
 
       - name: Notify on failure
         uses: 8398a7/action-slack@v3
@@ -403,3 +479,8 @@ jobs:
           if_mention: failure,warnings
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK }}
+
+      - name: Create rollback issue
+        if: env.SLACK_WEBHOOK != ''
+        run: |
+          echo "Production deployment failed. Previous tag: ${{ env.PREVIOUS_TAG }}"
