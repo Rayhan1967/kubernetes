@@ -48,8 +48,10 @@ jobs:
         with:
           version: latest
           args: --timeout=5m
+        working-directory: ./app
 
       - name: Run staticcheck
+        working-directory: ./app
         run: |
           go install honnef.co/go/tools/cmd/staticcheck@latest
           staticcheck ./...
@@ -104,7 +106,13 @@ jobs:
       - name: Run unit tests
         working-directory: ./app
         run: |
-          go test -v -race -coverprofile=coverage.out -covermode=atomic ./...
+          go test -v -race -coverprofile=coverage.out -covermode=atomic -json ./... > test-output.json
+
+      - name: Generate JUnit XML report
+        if: always()
+        working-directory: ./app
+        run: |
+          cat test-output.json | go run github.com/jstemmer/go-junit-report/v2@v2.1.0 > test-report.xml || true
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v4
@@ -119,8 +127,8 @@ jobs:
         if: always()
         with:
           name: go-tests
-          path: app/*.out
-          reporter: go-printf
+          path: app/test-report.xml
+          reporter: junit
 
   build:
     name: Build
