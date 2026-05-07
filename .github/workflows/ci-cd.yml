@@ -47,8 +47,7 @@ jobs:
         uses: golangci/golangci-lint-action@v6
         with:
           version: latest
-          args: --timeout=5m
-        working-directory: ./app
+          args: --timeout=5m ./app
 
       - name: Run staticcheck
         working-directory: ./app
